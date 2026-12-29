@@ -1,0 +1,979 @@
+diff --git a/doc/src/sgml/ref/psql-ref.sgml b/doc/src/sgml/ref/psql-ref.sgml
+index baf2606162f..39de54fd704 100644
+--- a/doc/src/sgml/ref/psql-ref.sgml
++++ b/doc/src/sgml/ref/psql-ref.sgml
+@@ -1204,7 +1204,51 @@ SELECT $1 \parse stmt1
+         </listitem>
+       </varlistentry>
+ 
+-      <varlistentry id="app-psql-meta-command-copyright">
++      <varlistentry id="app-psql-meta-command-asterisk">
++        <term><literal>\* <replaceable class="parameter">table_pattern</replaceable> [ <replaceable class="parameter">order_option</replaceable> ] [ l<replaceable class="parameter">limit</replaceable> ]</literal></term>
++        <listitem>
++         <para>
++          Find a table, view, materialized view, partitioned table, or foreign
++          table whose qualified name contains <replaceable>table_pattern</replaceable>,
++          and display its rows.  An asterisk in the pattern is interpreted as
++          a wildcard.  The order option can be <literal>o</literal> for the
++          primary key, <literal>oc</literal> for a configured created column,
++          or <literal>om</literal> for a configured modified column, with an
++          optional <literal>a</literal> or <literal>d</literal> suffix for
++          ascending or descending order.  If the limit is omitted, the
++          <literal>PSQL_MAGIC_DEFAULT_ROW_LIMIT</literal> variable is used,
++          defaulting to 5.
++         </para>
++         <para>
++          A second form,
++          <literal>\* <replaceable>table_pattern</replaceable> w [l|like|i|ilike]
++          <replaceable>column_pattern</replaceable>
++          <replaceable>column_value</replaceable></literal>, filters on the
++          first column matching <replaceable>column_pattern</replaceable>.
++          <literal>w</literal> or <literal>where</literal> tests equality,
++          while the optional operator is <literal>l</literal> or
++          <literal>like</literal> for <literal>LIKE</literal>, and
++          <literal>i</literal> or <literal>ilike</literal> for
++          <literal>ILIKE</literal>.  The operator may be joined to
++          <literal>w</literal> (<literal>wl</literal>,
++          <literal>wlike</literal>, <literal>wi</literal>, or
++          <literal>wilike</literal>) or supplied as the next argument.  The
++          value is quoted as an SQL string literal automatically.
++         </para>
++         <para>
++          The variables
++          <literal>PSQL_MAGIC_CREATED_COLUMN_PATTERNS</literal> and
++          <literal>PSQL_MAGIC_MODIFIED_COLUMN_PATTERNS</literal> contain
++          comma-separated column-name patterns.  If a table pattern matches
++          multiple relations, the command fails unless
++          <literal>PSQL_MAGIC_USE_1ST_ON_DUPLICATE</literal> is true.  The
++          <literal>PSQL_MAGIC_DEFAULT_ORDER_BY_DIRECTION</literal> variable
++          selects the default direction for order options without a suffix.
++         </para>
++        </listitem>
++       </varlistentry>
++
++       <varlistentry id="app-psql-meta-command-copyright">
+         <term><literal>\copyright</literal></term>
+         <listitem>
+         <para>
+diff --git a/src/bin/psql/Makefile b/src/bin/psql/Makefile
+index be0032652cd..a51130bfebc 100644
+--- a/src/bin/psql/Makefile
++++ b/src/bin/psql/Makefile
+@@ -36,6 +36,7 @@ OBJS = \
+ 	large_obj.o \
+ 	mainloop.o \
+ 	prompt.o \
++	psql_magic.o \
+ 	psqlscanslash.o \
+ 	sql_help.o \
+ 	startup.o \
+diff --git a/src/bin/psql/command.c b/src/bin/psql/command.c
+index f5fe9d2fb9e..3229e4f1861 100644
+--- a/src/bin/psql/command.c
++++ b/src/bin/psql/command.c
+@@ -40,8 +40,10 @@
+ #include "libpq/pqcomm.h"
+ #include "mainloop.h"
+ #include "pqexpbuffer.h"
++#include "psql_magic.h"
+ #include "psqlscanslash.h"
+ #include "settings.h"
++#include "stringutils.h"
+ #include "variables.h"
+ 
+ /*
+@@ -124,6 +126,8 @@ static backslashResult exec_command_print(PsqlScanState scan_state, bool active_
+ static backslashResult exec_command_parse(PsqlScanState scan_state, bool active_branch,
+ 										  const char *cmd);
+ static backslashResult exec_command_password(PsqlScanState scan_state, bool active_branch);
++static backslashResult exec_command_magic(PsqlScanState scan_state, bool active_branch,
++										  PQExpBuffer query_buf);
+ static backslashResult exec_command_prompt(PsqlScanState scan_state, bool active_branch,
+ 										   const char *cmd);
+ static backslashResult exec_command_pset(PsqlScanState scan_state, bool active_branch);
+@@ -475,6 +479,8 @@ exec_command(const char *cmd,
+ 			 strcmp(cmd, "zS") == 0 || strcmp(cmd, "zx") == 0 ||
+ 			 strcmp(cmd, "zSx") == 0 || strcmp(cmd, "zxS") == 0)
+ 		status = exec_command_z(scan_state, active_branch, cmd);
++	else if (strcmp(cmd, "*") == 0)
++		status = exec_command_magic(scan_state, active_branch, query_buf);
+ 	else if (strcmp(cmd, "!") == 0)
+ 		status = exec_command_shell_escape(scan_state, active_branch);
+ 	else if (strcmp(cmd, "?") == 0)
+@@ -493,6 +499,81 @@ exec_command(const char *cmd,
+ 	return status;
+ }
+ 
++/*
++ * \* -- build and execute a shorthand table query
++ */
++static backslashResult
++exec_command_magic(PsqlScanState scan_state, bool active_branch,
++				   PQExpBuffer query_buf)
++{
++	char	   *args[5];
++	int			argc = 0;
++	bool		too_many = false;
++	char	   *arg;
++	char	   *query;
++	backslashResult status = PSQL_CMD_SKIP_LINE;
++
++	while ((arg = psql_scan_slash_option(scan_state, OT_NORMAL,
++									   NULL, false)) != NULL)
++	{
++		size_t		arglen = strlen(arg);
++
++		if (arglen >= 2 && (arg[0] == '"' || arg[0] == '\'') &&
++			arg[arglen - 1] == arg[0])
++			strip_quotes(arg, arg[0], 0, pset.encoding);
++
++		if (argc < lengthof(args))
++			args[argc++] = arg;
++		else
++		{
++			too_many = true;
++			free(arg);
++		}
++	}
++
++	if (!active_branch)
++		goto cleanup;
++
++	if (argc == 0)
++	{
++		print_magic_help();
++		goto cleanup;
++	}
++	if (too_many)
++	{
++		pg_log_error("too many \\* arguments");
++		print_magic_help();
++		status = PSQL_CMD_ERROR;
++		goto cleanup;
++	}
++
++	query = build_magic_query(argc, (const char *const *) args);
++	if (!query)
++	{
++		status = PSQL_CMD_ERROR;
++		goto cleanup;
++	}
++
++	puts(query);
++	fflush(stdout);
++	if (query_buf)
++	{
++		resetPQExpBuffer(query_buf);
++		appendPQExpBufferStr(query_buf, query);
++		if (PQExpBufferBroken(query_buf))
++			pg_fatal("out of memory");
++		status = PSQL_CMD_SEND;
++	}
++	else if (!SendQuery(query, -1))
++		status = PSQL_CMD_ERROR;
++	free(query);
++
++cleanup:
++	while (argc > 0)
++		free(args[--argc]);
++	return status;
++}
++
+ 
+ /*
+  * \a -- toggle field alignment
+diff --git a/src/bin/psql/help.c b/src/bin/psql/help.c
+index bd62ac2aeb6..4cd4c776f24 100644
+--- a/src/bin/psql/help.c
++++ b/src/bin/psql/help.c
+@@ -161,6 +161,7 @@ slashUsage(unsigned short int pager)
+ 	initPQExpBuffer(&buf);
+ 
+ 	HELP0("General\n");
++	HELP0("  \\* [TABLE] [OPTIONS]   inspect a relation using shorthand notation\n");
+ 	HELP0("  \\copyright             show PostgreSQL usage and distribution terms\n");
+ 	HELP0("  \\crosstabview [COLUMNS] execute query and display result in crosstab\n");
+ 	HELP0("  \\errverbose            show most recent error message at maximum verbosity\n");
+diff --git a/src/bin/psql/meson.build b/src/bin/psql/meson.build
+index 922b2845267..f84d033f1b3 100644
+--- a/src/bin/psql/meson.build
++++ b/src/bin/psql/meson.build
+@@ -11,6 +11,7 @@ psql_sources = files(
+   'large_obj.c',
+   'mainloop.c',
+   'prompt.c',
++  'psql_magic.c',
+   'startup.c',
+   'stringutils.c',
+   'variables.c',
+@@ -78,6 +79,7 @@ tests += {
+       't/010_tab_completion.pl',
+       't/020_cancel.pl',
+       't/030_pager.pl',
++      't/060_psql_magic.pl',
+     ],
+   },
+ }
+diff --git a/src/bin/psql/psql_magic.c b/src/bin/psql/psql_magic.c
+new file mode 100644
+index 00000000000..9c3c400bf58
+--- /dev/null
++++ b/src/bin/psql/psql_magic.c
+@@ -0,0 +1,577 @@
++/*
++ * psql_magic - shorthand queries for inspecting tables
++ *
++ * Copyright (c) 2026, PostgreSQL Global Development Group
++ *
++ * src/bin/psql/psql_magic.c
++ */
++#include "postgres_fe.h"
++
++#include <ctype.h>
++#include <errno.h>
++
++#include "common.h"
++#include "common/logging.h"
++#include "fe_utils/string_utils.h"
++#include "libpq-fe.h"
++#include "pqexpbuffer.h"
++#include "psql_magic.h"
++#include "settings.h"
++#include "variables.h"
++
++typedef enum MagicOrder
++{
++	MAGIC_ORDER_NONE,
++	MAGIC_ORDER_PRIMARY_KEY,
++	MAGIC_ORDER_CREATED,
++	MAGIC_ORDER_MODIFIED,
++} MagicOrder;
++
++typedef enum MagicOperator
++{
++	MAGIC_OPERATOR_NONE,
++	MAGIC_OPERATOR_EQUAL,
++	MAGIC_OPERATOR_LIKE,
++	MAGIC_OPERATOR_ILIKE,
++} MagicOperator;
++
++typedef struct MagicOptions
++{
++	MagicOrder	order;
++	bool		descending;
++	const char *limit;
++	const char *column_pattern;
++	const char *column_value;
++	MagicOperator operator;
++} MagicOptions;
++
++static bool parse_magic_options(int argc, const char *const *argv,
++								MagicOptions *options);
++static bool parse_order_option(const char *option, MagicOptions *options);
++static bool parse_limit_option(const char *option);
++static char *find_relation(const char *pattern, char **oid);
++static char *find_column(const char *relid, const char *patterns,
++						 const char *relation);
++static char *find_primary_key(const char *relid);
++static void append_like_literal(PQExpBuffer query, const char *pattern);
++static int	get_default_limit(void);
++static bool get_default_order_direction(void);
++
++void
++print_magic_help(void)
++{
++	printf(
++		"psql_magic usage 1: \"\\* table_pattern [o|od|oa|oc|oca|ocd|om|oma|omd] [lX]\"\n"
++		"\n"
++		"    table_pattern - \"*\" can be used for wildcards; qualified names are searched\n"
++		"    o              - order by the primary key\n"
++		"    c|m            - order by a column matching the configured created|modified patterns\n"
++		"    a|d            - order ascending|descending\n"
++		"    lX             - limit the result to X rows\n"
++		"\n"
++		"psql_magic usage 2: \"\\* table_pattern w [l(like)|i(ilike)] column_pattern column_value\"\n"
++		"\n"
++		"    column_pattern - \"*\" can be used for wildcards\n"
++		"    column_value   - quoted as a string literal automatically\n"
++		"\n"
++		"Configuration variables:\n"
++		"    PSQL_MAGIC_DEFAULT_ROW_LIMIT\n"
++		"    PSQL_MAGIC_DEFAULT_ORDER_BY_DIRECTION\n"
++		"    PSQL_MAGIC_CREATED_COLUMN_PATTERNS\n"
++		"    PSQL_MAGIC_MODIFIED_COLUMN_PATTERNS\n"
++		"    PSQL_MAGIC_USE_1ST_ON_DUPLICATE\n");
++}
++
++/*
++ * Build a front-door query for a validated \* invocation.  All text supplied
++ * by the user is either literal-escaped or matched to catalog objects before
++ * it is included in the returned query.
++ */
++char *
++build_magic_query(int argc, const char *const *argv)
++{
++	MagicOptions options = {0};
++	PQExpBufferData query;
++	char	   *relation = NULL;
++	char	   *relid = NULL;
++	char	   *column = NULL;
++	char	   *order_columns = NULL;
++	char	   *result = NULL;
++	int			limit;
++
++	if (!parse_magic_options(argc, argv, &options))
++		return NULL;
++	limit = options.limit ? 0 : get_default_limit();
++	if (limit < 0)
++		return NULL;
++
++	relation = find_relation(argv[0], &relid);
++	if (!relation)
++		return NULL;
++
++	if (options.column_pattern)
++	{
++		column = find_column(relid, options.column_pattern, relation);
++		if (!column)
++			goto cleanup;
++	}
++
++	if (options.order != MAGIC_ORDER_NONE)
++	{
++		const char *patterns = NULL;
++
++		switch (options.order)
++		{
++			case MAGIC_ORDER_PRIMARY_KEY:
++				order_columns = find_primary_key(relid);
++				break;
++			case MAGIC_ORDER_CREATED:
++				patterns = GetVariable(pset.vars,
++									   "PSQL_MAGIC_CREATED_COLUMN_PATTERNS");
++				if (!patterns)
++					patterns = "created";
++				order_columns = find_column(relid, patterns, relation);
++				break;
++			case MAGIC_ORDER_MODIFIED:
++				patterns = GetVariable(pset.vars,
++									   "PSQL_MAGIC_MODIFIED_COLUMN_PATTERNS");
++				if (!patterns)
++					patterns = "modified";
++				order_columns = find_column(relid, patterns, relation);
++				break;
++			case MAGIC_ORDER_NONE:
++				break;
++		}
++
++		if (!order_columns)
++		{
++			if (options.order == MAGIC_ORDER_PRIMARY_KEY)
++				pg_log_error("could not determine a primary key for %s", relation);
++			goto cleanup;
++		}
++	}
++
++	initPQExpBuffer(&query);
++	appendPQExpBuffer(&query, "SELECT * FROM %s", relation);
++
++	if (column)
++	{
++		appendPQExpBuffer(&query, " WHERE %s", column);
++		switch (options.operator)
++		{
++			case MAGIC_OPERATOR_EQUAL:
++				appendPQExpBufferStr(&query, " = ");
++				break;
++			case MAGIC_OPERATOR_LIKE:
++				appendPQExpBufferStr(&query, " LIKE ");
++				break;
++			case MAGIC_OPERATOR_ILIKE:
++				appendPQExpBufferStr(&query, " ILIKE ");
++				break;
++			case MAGIC_OPERATOR_NONE:
++				Assert(false);
++				break;
++		}
++		appendStringLiteralConn(&query, options.column_value, pset.db);
++	}
++
++	if (order_columns)
++	{
++		appendPQExpBuffer(&query, " ORDER BY %s", order_columns);
++		if (options.descending)
++			appendPQExpBufferStr(&query, " DESC");
++	}
++
++	appendPQExpBufferStr(&query, " LIMIT ");
++	if (options.limit)
++		appendPQExpBufferStr(&query, options.limit + 1);
++	else
++		appendPQExpBuffer(&query, "%d", limit);
++	appendPQExpBufferChar(&query, ';');
++
++	if (PQExpBufferBroken(&query))
++		pg_fatal("out of memory");
++
++	result = pg_strdup(query.data);
++	termPQExpBuffer(&query);
++
++cleanup:
++	free(order_columns);
++	free(column);
++	free(relid);
++	free(relation);
++	return result;
++}
++
++static bool
++parse_magic_options(int argc, const char *const *argv, MagicOptions *options)
++{
++	const char *order_option = NULL;
++	const char *limit_option = NULL;
++
++	if (argc < 1 || argc > 5 || argv[0][0] == '\0')
++		goto invalid_syntax;
++
++	if (argc == 4 || argc == 5)
++	{
++		const char *keyword = argv[1];
++		const char *operator = NULL;
++
++		if (argc == 5)
++		{
++			operator = argv[2];
++			options->column_pattern = argv[3];
++			options->column_value = argv[4];
++		}
++		else
++		{
++			options->column_pattern = argv[2];
++			options->column_value = argv[3];
++		}
++
++		if (argc == 5)
++		{
++			if (strcmp(keyword, "w") != 0)
++				goto invalid_syntax;
++			if (strcmp(operator, "l") == 0 || strcmp(operator, "like") == 0)
++				options->operator = MAGIC_OPERATOR_LIKE;
++			else if (strcmp(operator, "i") == 0 ||
++					 strcmp(operator, "ilike") == 0)
++				options->operator = MAGIC_OPERATOR_ILIKE;
++			else
++				goto invalid_syntax;
++		}
++		else
++		{
++			if (strcmp(keyword, "w") == 0 || strcmp(keyword, "where") == 0)
++				options->operator = MAGIC_OPERATOR_EQUAL;
++			else if (strcmp(keyword, "wl") == 0 || strcmp(keyword, "wlike") == 0)
++				options->operator = MAGIC_OPERATOR_LIKE;
++			else if (strcmp(keyword, "wi") == 0 || strcmp(keyword, "wilike") == 0)
++				options->operator = MAGIC_OPERATOR_ILIKE;
++			else
++				goto invalid_syntax;
++		}
++	}
++	else if (argc > 1)
++	{
++		int			i;
++
++		for (i = 1; i < argc; i++)
++		{
++			if (argv[i][0] == 'l')
++			{
++				if (limit_option || !parse_limit_option(argv[i]))
++					goto invalid_syntax;
++				limit_option = argv[i];
++			}
++			else
++			{
++				if (order_option)
++					goto invalid_syntax;
++				order_option = argv[i];
++			}
++		}
++
++		if (order_option && !parse_order_option(order_option, options))
++			goto invalid_syntax;
++		options->limit = limit_option;
++	}
++
++	if (options->order != MAGIC_ORDER_NONE &&
++		(!order_option || (order_option[strlen(order_option) - 1] != 'a' &&
++						   order_option[strlen(order_option) - 1] != 'd')))
++		options->descending = get_default_order_direction();
++
++	return true;
++
++invalid_syntax:
++	pg_log_error("invalid \\* syntax");
++	print_magic_help();
++	return false;
++}
++
++static bool
++parse_order_option(const char *option, MagicOptions *options)
++{
++	size_t		len = strlen(option);
++
++	if (len < 1 || len > 3 || option[0] != 'o')
++		return false;
++
++	options->order = MAGIC_ORDER_PRIMARY_KEY;
++	if (len > 1)
++	{
++		if (option[1] == 'c')
++			options->order = MAGIC_ORDER_CREATED;
++		else if (option[1] == 'm')
++			options->order = MAGIC_ORDER_MODIFIED;
++		else if (option[1] != 'a' && option[1] != 'd')
++			return false;
++	}
++	if (len == 3 && (option[1] == 'a' || option[1] == 'd' ||
++					 (option[2] != 'a' && option[2] != 'd')))
++		return false;
++
++	if (option[len - 1] == 'a')
++		options->descending = false;
++	else if (option[len - 1] == 'd')
++		options->descending = true;
++	return true;
++}
++
++static bool
++parse_limit_option(const char *option)
++{
++	const char *value = option + 1;
++	const char *p;
++	char	   *end;
++
++	if (*value == '\0')
++		return false;
++	for (p = value; *p != '\0'; p++)
++	{
++		if (!isdigit((unsigned char) *p))
++			return false;
++	}
++
++	errno = 0;
++	(void) strtoi64(value, &end, 10);
++	return errno == 0 && *end == '\0' && end != value;
++}
++
++static char *
++find_relation(const char *pattern, char **oid)
++{
++	PQExpBufferData query;
++	PGresult   *result;
++	char	   *relation = NULL;
++	int			ntuples;
++
++	*oid = NULL;
++	initPQExpBuffer(&query);
++	appendPQExpBufferStr(&query,
++						 "SELECT pg_catalog.format('%I.%I', n.nspname, c.relname), c.oid::pg_catalog.text\n"
++						 "FROM pg_catalog.pg_class AS c\n"
++						 "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace\n"
++						 "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')\n"
++						 "  AND n.nspname <> 'information_schema'\n"
++						 "  AND pg_catalog.format('%I.%I', n.nspname, c.relname) ILIKE ");
++	append_like_literal(&query, pattern);
++	appendPQExpBufferStr(&query,
++						 "\nORDER BY pg_catalog.length(pg_catalog.format('%I.%I', n.nspname, c.relname)), 1");
++	if (PQExpBufferBroken(&query))
++		pg_fatal("out of memory");
++
++	result = PSQLexec(query.data);
++	termPQExpBuffer(&query);
++	if (!result)
++		return NULL;
++
++	ntuples = PQntuples(result);
++	if (ntuples == 0)
++	{
++		if (!pset.quiet)
++			pg_log_error("did not find any relation for pattern \"%%%s%%\"", pattern);
++		PQclear(result);
++		return NULL;
++	}
++
++	if (ntuples > 1)
++	{
++		bool		use_first = false;
++		const char *setting =
++			GetVariable(pset.vars, "PSQL_MAGIC_USE_1ST_ON_DUPLICATE");
++		int			i;
++
++		if (setting)
++			(void) ParseVariableBool(setting,
++									 "PSQL_MAGIC_USE_1ST_ON_DUPLICATE",
++									 &use_first);
++
++		pg_log_error("more than one relation matches pattern \"%%%s%%\"", pattern);
++		for (i = 0; i < ntuples; i++)
++			pg_log_error("%s", PQgetvalue(result, i, 0));
++
++		if (!use_first)
++		{
++			PQclear(result);
++			return NULL;
++		}
++	}
++
++	relation = pg_strdup(PQgetvalue(result, 0, 0));
++	*oid = pg_strdup(PQgetvalue(result, 0, 1));
++	PQclear(result);
++	return relation;
++}
++
++static char *
++find_column(const char *relid, const char *patterns, const char *relation)
++{
++	PQExpBufferData query;
++	PGresult   *result;
++	const char *p = patterns;
++	bool		have_pattern = false;
++	char	   *column = NULL;
++
++	initPQExpBuffer(&query);
++	appendPQExpBuffer(&query,
++					  "SELECT pg_catalog.quote_ident(a.attname)\n"
++					  "FROM pg_catalog.pg_attribute AS a\n"
++					  "WHERE a.attrelid = %s::pg_catalog.oid\n"
++					  "  AND a.attnum > 0\n"
++					  "  AND NOT a.attisdropped\n"
++					  "  AND (",
++					  relid);
++
++	while (*p != '\0')
++	{
++		PQExpBufferData pattern_buf;
++		const char *end = strchr(p, ',');
++		const char *start = p;
++		size_t		len;
++
++		if (!end)
++			end = p + strlen(p);
++		while (start < end && isspace((unsigned char) *start))
++			start++;
++		while (end > start && isspace((unsigned char) end[-1]))
++			end--;
++		len = end - start;
++
++		if (len > 0)
++		{
++			initPQExpBuffer(&pattern_buf);
++			appendBinaryPQExpBuffer(&pattern_buf, start, len);
++			if (have_pattern)
++				appendPQExpBufferStr(&query, " OR ");
++			appendPQExpBufferStr(&query, "a.attname LIKE ");
++			append_like_literal(&query, pattern_buf.data);
++			termPQExpBuffer(&pattern_buf);
++			have_pattern = true;
++		}
++
++		p = *end == ',' ? end + 1 : end;
++	}
++
++	if (!have_pattern)
++	{
++		pg_log_error("no column patterns configured");
++		termPQExpBuffer(&query);
++		return NULL;
++	}
++	appendPQExpBufferStr(&query, ")\nORDER BY a.attnum");
++	if (PQExpBufferBroken(&query))
++		pg_fatal("out of memory");
++
++	result = PSQLexec(query.data);
++	termPQExpBuffer(&query);
++	if (!result)
++		return NULL;
++
++	if (PQntuples(result) == 0)
++	{
++		pg_log_error("did not find a column in %s for pattern \"%s\"",
++					 relation, patterns);
++		PQclear(result);
++		return NULL;
++	}
++	if (PQntuples(result) > 1 && !pset.quiet)
++		pg_log_error("warning: multiple columns in %s match pattern \"%s\"; using %s",
++					 relation, patterns, PQgetvalue(result, 0, 0));
++
++	column = pg_strdup(PQgetvalue(result, 0, 0));
++	PQclear(result);
++	return column;
++}
++
++static char *
++find_primary_key(const char *relid)
++{
++	PQExpBufferData query;
++	PQExpBufferData columns;
++	PGresult   *result;
++	char	   *primary_key = NULL;
++	int			i;
++
++	initPQExpBuffer(&query);
++	appendPQExpBuffer(&query,
++					  "SELECT pg_catalog.quote_ident(a.attname)\n"
++					  "FROM pg_catalog.pg_index AS i\n"
++					  "CROSS JOIN LATERAL pg_catalog.generate_series(0, i.indnkeyatts - 1) AS s(n)\n"
++					  "JOIN pg_catalog.pg_attribute AS a\n"
++					  "  ON a.attrelid = i.indrelid AND a.attnum = i.indkey[s.n]\n"
++					  "WHERE i.indrelid = %s::pg_catalog.oid\n"
++					  "  AND i.indisprimary\n"
++					  "ORDER BY s.n",
++					  relid);
++	if (PQExpBufferBroken(&query))
++		pg_fatal("out of memory");
++	result = PSQLexec(query.data);
++	termPQExpBuffer(&query);
++	if (!result)
++		return NULL;
++
++	initPQExpBuffer(&columns);
++	for (i = 0; i < PQntuples(result); i++)
++	{
++		if (i > 0)
++			appendPQExpBufferStr(&columns, ", ");
++		appendPQExpBufferStr(&columns, PQgetvalue(result, i, 0));
++	}
++	if (columns.len > 0)
++		primary_key = pg_strdup(columns.data);
++	termPQExpBuffer(&columns);
++	PQclear(result);
++	return primary_key;
++}
++
++static void
++append_like_literal(PQExpBuffer query, const char *pattern)
++{
++	PQExpBufferData value;
++	const char *p;
++
++	initPQExpBuffer(&value);
++	appendPQExpBufferChar(&value, '%');
++	for (p = pattern; *p != '\0'; p++)
++		appendPQExpBufferChar(&value, *p == '*' ? '%' : *p);
++	appendPQExpBufferChar(&value, '%');
++	if (PQExpBufferBroken(&value))
++		pg_fatal("out of memory");
++	appendStringLiteralConn(query, value.data, pset.db);
++	termPQExpBuffer(&value);
++}
++
++static int
++get_default_limit(void)
++{
++	int			limit = 5;
++	const char *value = GetVariable(pset.vars,
++									"PSQL_MAGIC_DEFAULT_ROW_LIMIT");
++
++	if (value)
++		(void) ParseVariableNum(value, "PSQL_MAGIC_DEFAULT_ROW_LIMIT",
++								&limit);
++	if (limit < 0)
++	{
++		pg_log_error("PSQL_MAGIC_DEFAULT_ROW_LIMIT must not be negative");
++		return -1;
++	}
++	return limit;
++}
++
++static bool
++get_default_order_direction(void)
++{
++	int			direction = 0;
++	const char *value = GetVariable(pset.vars,
++									"PSQL_MAGIC_DEFAULT_ORDER_BY_DIRECTION");
++
++	if (value)
++		(void) ParseVariableNum(value,
++								"PSQL_MAGIC_DEFAULT_ORDER_BY_DIRECTION",
++								&direction);
++	return direction != 0;
++}
+diff --git a/src/bin/psql/psql_magic.h b/src/bin/psql/psql_magic.h
+new file mode 100644
+index 00000000000..efde04f52e1
+--- /dev/null
++++ b/src/bin/psql/psql_magic.h
+@@ -0,0 +1,14 @@
++/*
++ * psql_magic - shorthand queries for inspecting tables
++ *
++ * Copyright (c) 2026, PostgreSQL Global Development Group
++ *
++ * src/bin/psql/psql_magic.h
++ */
++#ifndef PSQL_MAGIC_H
++#define PSQL_MAGIC_H
++
++extern void print_magic_help(void);
++extern char *build_magic_query(int argc, const char *const *argv);
++
++#endif							/* PSQL_MAGIC_H */
+diff --git a/src/bin/psql/t/060_psql_magic.pl b/src/bin/psql/t/060_psql_magic.pl
+new file mode 100644
+index 00000000000..319501aa537
+--- /dev/null
++++ b/src/bin/psql/t/060_psql_magic.pl
+@@ -0,0 +1,142 @@
++# Copyright (c) 2026, PostgreSQL Global Development Group
++
++use strict;
++use warnings FATAL => 'all';
++
++use PostgreSQL::Test::Cluster;
++use PostgreSQL::Test::Utils;
++use Test::More;
++
++my $node = PostgreSQL::Test::Cluster->new('magic');
++$node->init;
++$node->start;
++
++$node->safe_psql(
++	'postgres',
++	qq{
++CREATE TABLE magic_sample
++	(id integer PRIMARY KEY, created_at integer, updated_at integer, payload text);
++INSERT INTO magic_sample
++	VALUES (1, 30, 10, 'first'),
++	       (2, 20, 30, 'O''Reilly'),
++	       (3, 10, 20, 'third');
++CREATE TABLE "magic weird" ("odd column" integer PRIMARY KEY);
++INSERT INTO "magic weird" VALUES (1);
++});
++
++my ($ret, $stdout, $stderr);
++
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	"\\set PSQL_MAGIC_DEFAULT_ROW_LIMIT 2\n"
++	  . "\\* magic_sample");
++is($ret, 0, '\* selects a table with the default limit');
++like(
++	$stdout,
++	qr/^SELECT \* FROM public\.magic_sample LIMIT 2;/m,
++	'generated SQL is displayed');
++is($stderr, '', '\* has no server or client errors');
++
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	"\\set PSQL_MAGIC_DEFAULT_ORDER_BY_DIRECTION 1\n"
++	  . "\\* magic_sample od l1");
++is($ret, 0, '\* accepts an explicit order and limit');
++like(
++	$stdout,
++	qr/^SELECT \* FROM public\.magic_sample ORDER BY id DESC LIMIT 1;/m,
++	'generated query orders by the primary key');
++like($stdout, qr/^3\|10\|20\|third$/m, 'ordered result is returned');
++is($stderr, '', 'ordered \* has no errors');
++
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	"\\set PSQL_MAGIC_CREATED_COLUMN_PATTERNS created,timestamp\n"
++	  . "\\* magic_sample ocd l1");
++is($ret, 0, '\* accepts a configured created-column pattern');
++like(
++	$stdout,
++	qr/^SELECT \* FROM public\.magic_sample ORDER BY created_at DESC LIMIT 1;/m,
++	'created-column pattern is resolved to an identifier');
++
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	"\\* magic_sample w pay* \"O'Reilly\"");
++is($ret, 0, '\* accepts a where clause');
++like(
++	$stdout,
++	qr/WHERE payload = 'O''Reilly' LIMIT 5;/,
++	'column and string values are quoted safely');
++like($stdout, qr/^2\|20\|30\|O'Reilly$/m, 'escaped value is matched');
++is($stderr, '', 'where \* has no errors');
++
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	'\\* magic_sample w i pay* O%');
++is($ret, 0, '\* accepts a separated ILIKE operator');
++like(
++	$stdout,
++	qr/WHERE payload ILIKE 'O%' LIMIT 5;/,
++	'separated operator produces ILIKE');
++like($stdout, qr/^2\|20\|30\|O'Reilly$/m, 'separated ILIKE filters rows');
++is($stderr, '', 'separated operator has no errors');
++
++($ret, $stdout, $stderr) =
++  $node->psql('postgres', '\* "magic*weird" o l1');
++is($ret, 0, '\* handles quoted identifiers');
++like(
++	$stdout,
++	qr/SELECT \* FROM public\."magic weird" ORDER BY "odd column" LIMIT 1;/,
++	'catalog-derived identifiers remain correctly quoted');
++is($stderr, '', 'quoted-identifier query has no errors');
++
++($ret, $stdout, $stderr) = $node->psql('postgres', '\*');
++is($ret, 0, '\* without arguments shows help');
++like($stdout, qr/psql_magic usage 1/, '\* without arguments prints usage');
++is($stderr, '', 'help does not produce an error');
++
++my $long_pattern = 'x' x 8192;
++($ret, $stdout, $stderr) =
++  $node->psql('postgres', "\\* $long_pattern", on_error_stop => 1);
++is($ret, 3, 'an overlong relation pattern is handled without crashing');
++is($stdout, '', 'overlong relation pattern does not emit partial SQL');
++is($stderr, '', 'quiet mode suppresses the lookup diagnostic');
++
++my $long_value = 'x' x 8192;
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	"\\* magic_sample w payload $long_value",
++	on_error_stop => 1);
++is($ret, 0, 'an overlong filter value is handled without truncation');
++like(
++	$stdout,
++	qr/WHERE payload = '[x]{8192}' LIMIT 5;/,
++	'long filter value remains intact in generated SQL');
++
++($ret, $stdout, $stderr) = $node->psql(
++	'postgres',
++	'\* magic_sample w payload value extra',
++	on_error_stop => 1);
++is($ret, 3, 'too many arguments are rejected');
++like($stderr, qr/too many \\\* arguments/, 'too many arguments are diagnosed');
++
++my ($direct_stdout, $direct_stderr);
++my $direct_cmd = [
++	$node->installed_command('psql'),
++	'--no-psqlrc',
++	'--no-align',
++	'--tuples-only',
++	'--quiet',
++	'--dbname' => $node->connstr('postgres'),
++	'--command' => '\* magic_sample l1',
++];
++ok(
++	IPC::Run::run($direct_cmd, '>' => \$direct_stdout, '2>' => \$direct_stderr),
++	'\* executes through psql -c');
++like(
++	$direct_stdout,
++	qr/^SELECT \* FROM public\.magic_sample LIMIT 1;/m,
++	'-c form displays generated SQL');
++is($direct_stderr, '', '-c form has no errors');
++
++done_testing();
+diff --git a/src/bin/psql/tab-complete.in.c b/src/bin/psql/tab-complete.in.c
+index bc282a74d2a..1a7ab01c833 100644
+--- a/src/bin/psql/tab-complete.in.c
++++ b/src/bin/psql/tab-complete.in.c
+@@ -1922,6 +1922,7 @@ psql_completion(const char *text, int start, int end)
+ 
+ 	/* psql's backslash commands. */
+ 	static const char *const backslash_commands[] = {
++		"\\*",
+ 		"\\a",
+ 		"\\bind", "\\bind_named",
+ 		"\\connect", "\\conninfo", "\\C", "\\cd", "\\close_prepared", "\\copy",
