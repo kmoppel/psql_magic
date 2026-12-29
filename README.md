@@ -22,7 +22,7 @@ psql_magic usage 1: "\* table_pattern [o|od|oa|oc|oca|ocd|om|oma|omd] [lX]"
 		[a|d] -> [asc|desc]. column patterns defined by psql_magic_created_column_patterns variable 
 	[lX] - optional "limit X" clause. if not specified default "limit" defined by psql_magic_default_row_limit wil be used
 
-psql_magic usage 2: "\* table_pattern w[here] column_pattern column_value"
+psql_magic usage 2: "\* table_pattern w[here] [l(like)|i(ilike)] column_pattern column_value"
 
 	table_pattern - "*" can be used for wildcards. full table names (with schema) will be searched
 	column_pattern - "*" can be used for wildcards
